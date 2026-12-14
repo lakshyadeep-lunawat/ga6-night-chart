@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Dummy revenue chart</title>
+<style>
+ body{font-family:sans-serif;margin:30px}
+ #tip{position:absolute;display:none;background:#222;color:#fff;padding:4px 8px;border-radius:4px;font-size:13px;pointer-events:none}
+ rect:hover{fill:#e67e22}
+</style></head>
+<body>
+<h2>Daily revenue</h2>
+<p>Assignment ID: <b>TEST-7Q2K</b>. Hover a bar for exact revenue.</p>
+<svg id="c" width="700" height="360"></svg>
+<div id="tip" class="tooltip" role="tooltip"></div>
+<script>
+// Known answers: D01 48213, D02 51987, D03 39402, D04 60555, D05 45120
+// Values are obfuscated so they are not readable from the source text directly.
+const enc = [48213, 51987, 39402, 60555, 45120].map(v => (v ^ 0x5a5a) + 7);
+const vals = enc.map(v => (v - 7) ^ 0x5a5a);
+const svg = document.getElementById('c'), tip = document.getElementById('tip');
+const max = 65000, ns = 'http://www.w3.org/2000/svg';
+vals.forEach((v, i) => {
+  const h = v / max * 300, r = document.createElementNS(ns, 'rect');
+  r.setAttribute('x', 60 + i * 120); r.setAttribute('y', 320 - h);
+  r.setAttribute('width', 80); r.setAttribute('height', h); r.setAttribute('fill', '#3b82f6');
+  r.addEventListener('mousemove', e => { tip.style.display='block'; tip.style.left=e.pageX+12+'px'; tip.style.top=e.pageY-10+'px';
+    tip.textContent = 'D0' + (i+1) + ': $' + v.toLocaleString('en-US'); });
+  r.addEventListener('mouseleave', () => tip.style.display='none');
+  svg.appendChild(r);
+  const t = document.createElementNS(ns, 'text');
+  t.setAttribute('x', 100 + i * 120); t.setAttribute('y', 340); t.setAttribute('text-anchor', 'middle');
+  t.textContent = 'D0' + (i+1); svg.appendChild(t);
+});
+</script>
+</body></html>

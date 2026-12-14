@@ -1,0 +1,48 @@
+name: ga6-watcher
+on:
+  schedule:
+    - cron: "23 * * * *"        # every hour; queued runs wait, so there is always one watcher
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "watch or check-login"
+        default: watch
+concurrency:
+  group: ga6-watcher
+  cancel-in-progress: false
+permissions:
+  contents: write               # lets the built-in token commit report.json
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install requests playwright && python -m playwright install --with-deps chromium
+      - name: Restore login
+        env: { AUTH_STATE_B64: "${{ secrets.AUTH_STATE_B64 }}" }
+        run: echo "$AUTH_STATE_B64" | base64 -d | gunzip > /tmp/auth_state.json
+      - name: Run
+        env:
+          GA6_EMAIL: ${{ secrets.GA6_EMAIL }}
+          GA6_QUIZ_SIGN: ${{ secrets.GA6_QUIZ_SIGN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: claude-opus-5-5
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          AUTH_STATE: /tmp/auth_state.json
+          HEADLESS: "1"
+          BROWSER_CHANNEL: ""
+          RUN_MINUTES: "345"
+          POLL_SEC: "30"
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "check-login" ]; then
+            python agent/watcher.py --check-login && python agent/watcher.py --status
+          else
+            python agent/watcher.py
+          fi
+      - run: rm -f /tmp/auth_state.json
+        if: always()
