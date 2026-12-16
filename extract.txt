@@ -39,6 +39,8 @@ CLICK_SAVE = os.environ.get("CLICK_SAVE", "1") == "1"
 PROFILE    = str(HERE / "chrome-profile")
 CHANNEL    = os.environ.get("BROWSER_CHANNEL", "chrome") or None
 HEADLESS   = os.environ.get("HEADLESS", "0") == "1"
+AUTH_STATE = os.environ.get("AUTH_STATE", "")             # cloud: exported login (storage_state json)
+RUN_MINUTES = float(os.environ.get("RUN_MINUTES", "0"))  # cloud: stop after N minutes (0 = forever)
 
 from urllib.parse import quote, unquote
 def qs():
@@ -49,8 +51,15 @@ STATUS_URL = lambda: f"{BASE}/night-chart-status?{qs()}"
 CHART_URL  = lambda: f"{BASE}/questionData?{qs()}"
 
 # ---------------------------------------------------------------- helpers
+def redact(msg):
+    sign = unquote(QUIZ_SIGN)
+    for secret in {EMAIL, quote(EMAIL, safe=''), sign, quote(sign, safe=''), QUIZ_SIGN, ANTHROPIC_KEY, GH_TOKEN}:
+        if secret and len(secret) > 5:
+            msg = msg.replace(secret, "***")
+    return msg
+
 def log(*a):
-    msg = f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(x) for x in a)
+    msg = redact(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(x) for x in a))
     print(msg, flush=True)
     with open(LOGS / "watcher.log", "a", encoding="utf-8") as f:
         f.write(msg + "\n")
@@ -258,13 +267,30 @@ def submit(page, link, outdir):
             log("Save click failed:", e)
     return text
 
+# ---------------------------------------------------------------- browser
+def open_context(p):
+    """Laptop: persistent Chrome profile. Cloud: fresh Chromium + exported login state."""
+    if AUTH_STATE and pathlib.Path(AUTH_STATE).exists():
+        browser = p.chromium.launch(headless=HEADLESS, channel=CHANNEL)
+        return browser.new_context(storage_state=AUTH_STATE, viewport={"width": 1400, "height": 1000})
+    return p.chromium.launch_persistent_context(PROFILE, headless=HEADLESS, channel=CHANNEL,
+                                                viewport={"width": 1400, "height": 1000})
+
+def login_ok(page):
+    """True only if GA6 shows we're logged in AND the server returned our saved scores."""
+    page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
+    page.wait_for_timeout(5000)
+    logged = page.locator("#logged-in-email").count() > 0
+    saves = page.locator("#notification").inner_text() if page.locator("#notification").count() else ""
+    log("login check: logged_in =", logged, "| server scores visible =", "Score:" in saves)
+    return logged and "Score:" in saves
+
 # ---------------------------------------------------------------- one full solve
 def solve(test_file=None):
     from playwright.sync_api import sync_playwright
     outdir = LOGS / datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S"); outdir.mkdir()
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(PROFILE, headless=HEADLESS, channel=CHANNEL,
-                                                   viewport={"width": 1400, "height": 1000})
+        ctx = open_context(p)
         page = ctx.new_page()
         url = pathlib.Path(test_file).resolve().as_uri() if test_file else CHART_URL()
         data, shot = capture_chart(page, url, outdir)
@@ -303,6 +329,29 @@ def main():
             print("Log in with Google in the window, check you see 'You are logged in as', then close the window.")
             pg.wait_for_event("close", timeout=0)
         return
+    if "--export-auth" in sys.argv:
+        import gzip
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(PROFILE, headless=True, channel=CHANNEL)
+            pg = ctx.new_page()
+            if not login_ok(pg):
+                sys.exit("Not logged in here - run: python watcher.py --login  first")
+            st = ctx.storage_state()
+            ctx.close()
+        keep = lambda d: "sanand" in d or "google" in d
+        st["cookies"] = [c for c in st["cookies"] if keep(c["domain"])]
+        st["origins"] = [o for o in st["origins"] if "sanand" in o["origin"]]
+        blob = base64.b64encode(gzip.compress(json.dumps(st).encode())).decode()
+        (HERE / "auth_state.b64").write_text(blob)
+        print(f"Saved auth_state.b64 ({len(blob)} chars, {len(st['cookies'])} cookies). Keep it private.")
+        return
+    if "--check-login" in sys.argv:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            ctx = open_context(p)
+            ok = login_ok(ctx.new_page()); ctx.close()
+        print("LOGIN OK" if ok else "LOGIN FAILED"); sys.exit(0 if ok else 1)
     if "--test" in sys.argv:
         print(json.dumps(solve(test_file=str(HERE / "test_chart.html")), indent=2)); return
     if "--status" in sys.argv:
@@ -315,7 +364,8 @@ def main():
     keep_awake()
     notify("Watcher started")
     last_beat = 0; fails = 0; done_score = 0.0
-    while True:
+    t0 = time.time()
+    while not RUN_MINUTES or time.time() - t0 < RUN_MINUTES * 60:
         try:
             st = get_status(); fails = 0
             if time.time() - last_beat > 3600:
@@ -334,6 +384,7 @@ def main():
             if fails == 10:
                 notify(f"Status endpoint failing: {e}", "high")
         time.sleep(POLL_SEC)
+    log("run time limit reached, exiting (next run takes over)")
 
 if __name__ == "__main__":
     main()
