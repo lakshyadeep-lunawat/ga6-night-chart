@@ -20,10 +20,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.12" }
+        with:
+          python-version: "3.12"
       - run: pip install requests playwright && python -m playwright install --with-deps chromium
       - name: Restore login
-        env: { AUTH_STATE_B64: "${{ secrets.AUTH_STATE_B64 }}" }
+        env:
+          AUTH_STATE_B64: "${{ secrets.AUTH_STATE_B64 }}"
         run: echo "$AUTH_STATE_B64" | base64 -d | gunzip > /tmp/auth_state.json
       - name: Run
         id: run_watcher
