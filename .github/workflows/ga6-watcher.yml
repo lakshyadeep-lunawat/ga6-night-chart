@@ -1,7 +1,7 @@
 name: ga6-watcher
 on:
   schedule:
-    - cron: "23 * * * *"        # every hour; queued runs wait, so there is always one watcher
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -11,11 +11,12 @@ concurrency:
   group: ga6-watcher
   cancel-in-progress: false
 permissions:
-  contents: write               # lets the built-in token commit report.json
+  contents: write
+  actions: write
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 358
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,7 +26,10 @@ jobs:
         env: { AUTH_STATE_B64: "${{ secrets.AUTH_STATE_B64 }}" }
         run: echo "$AUTH_STATE_B64" | base64 -d | gunzip > /tmp/auth_state.json
       - name: Run
+        id: run_watcher
+        continue-on-error: true
         env:
+          PYTHONUNBUFFERED: "1"
           GA6_EMAIL: ${{ secrets.GA6_EMAIL }}
           GA6_QUIZ_SIGN: ${{ secrets.GA6_QUIZ_SIGN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -36,13 +40,31 @@ jobs:
           AUTH_STATE: /tmp/auth_state.json
           HEADLESS: "1"
           BROWSER_CHANNEL: ""
-          RUN_MINUTES: "345"
-          POLL_SEC: "30"
+          RUN_MINUTES: "300"
+          POLL_SEC: "25"
+          MAX_SOLVE_TRIES: "3"
         run: |
           if [ "${{ github.event.inputs.mode }}" = "check-login" ]; then
             python agent/watcher.py --check-login && python agent/watcher.py --status
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
           else
+            set +e
             python agent/watcher.py
+            code=$?
+            echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+            echo "Watcher exited with code $code"
+            exit 0
           fi
+      - name: Handoff next run on exit code 42
+        if: steps.run_watcher.outputs.exit_code == '42'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run ga6-watcher.yml -R "${{ github.repository }}" -f mode=watch
+      - name: Fail loudly on unexpected exit
+        if: steps.run_watcher.outputs.exit_code != '0' && steps.run_watcher.outputs.exit_code != '42'
+        run: |
+          echo "Unexpected exit code: ${{ steps.run_watcher.outputs.exit_code }}"
+          exit 1
       - run: rm -f /tmp/auth_state.json
         if: always()
