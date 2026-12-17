@@ -1,19 +1,13 @@
 """
-GA6 night-chart agent.
-
-  python watcher.py --login      # once: opens Chrome, log into GA6 with Google, then close the window
-  python watcher.py --test       # dry run on test_chart.html (no GitHub, no submit)
-  python watcher.py              # the real overnight watcher
-
-Settings come from .env (see .env.example). Never commit .env or the chrome-profile folder.
+GA6 night-chart agent (fixed: submit resilience, raw tooltip logging, retry circuit breaker, exit 42 handoff).
 """
 import base64, json, os, re, sys, time, ctypes, traceback, pathlib, datetime
 import requests
+from urllib.parse import quote, unquote
 
 HERE = pathlib.Path(__file__).resolve().parent
 LOGS = HERE / "logs"; LOGS.mkdir(exist_ok=True)
 
-# ---------------------------------------------------------------- config
 def load_env():
     p = HERE / ".env"
     if p.exists():
@@ -24,25 +18,25 @@ def load_env():
                 os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 load_env()
 
-EMAIL      = os.environ.get("GA6_EMAIL", "")
-QUIZ_SIGN  = os.environ.get("GA6_QUIZ_SIGN", "")        # the raw quizSign value (url-DEcoded or encoded, both ok)
-QID        = "q-night-chart-server"
-BASE       = "https://exam.sanand.workers.dev"
-GA6_URL    = f"{BASE}/tds-2026-09-ga6"
+EMAIL         = os.environ.get("GA6_EMAIL", "")
+QUIZ_SIGN     = os.environ.get("GA6_QUIZ_SIGN", "")
+QID           = "q-night-chart-server"
+BASE          = "https://exam.sanand.workers.dev"
+GA6_URL       = f"{BASE}/tds-2026-09-ga6"
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-MODEL      = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
-GH_TOKEN   = os.environ.get("GITHUB_TOKEN", "")
-GH_REPO    = os.environ.get("GITHUB_REPO", "")          # e.g. yourname/ga6-night-chart  (PUBLIC repo)
-NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")           # optional: phone alerts via ntfy.sh app
-POLL_SEC   = int(os.environ.get("POLL_SEC", "30"))
-CLICK_SAVE = os.environ.get("CLICK_SAVE", "1") == "1"
-PROFILE    = str(HERE / "chrome-profile")
-CHANNEL    = os.environ.get("BROWSER_CHANNEL", "chrome") or None
-HEADLESS   = os.environ.get("HEADLESS", "0") == "1"
-AUTH_STATE = os.environ.get("AUTH_STATE", "")             # cloud: exported login (storage_state json)
-RUN_MINUTES = float(os.environ.get("RUN_MINUTES", "0"))  # cloud: stop after N minutes (0 = forever)
+MODEL         = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
+GH_TOKEN      = os.environ.get("GITHUB_TOKEN", "")
+GH_REPO       = os.environ.get("GITHUB_REPO", "")
+NTFY_TOPIC    = os.environ.get("NTFY_TOPIC", "")
+POLL_SEC      = int(os.environ.get("POLL_SEC", "25"))
+CLICK_SAVE    = os.environ.get("CLICK_SAVE", "1") == "1"
+PROFILE       = str(HERE / "chrome-profile")
+CHANNEL       = os.environ.get("BROWSER_CHANNEL", "chrome") or None
+HEADLESS      = os.environ.get("HEADLESS", "0") == "1"
+AUTH_STATE    = os.environ.get("AUTH_STATE", "")
+RUN_MINUTES   = float(os.environ.get("RUN_MINUTES", "300"))
+MAX_SOLVE_TRIES = int(os.environ.get("MAX_SOLVE_TRIES", "3"))
 
-from urllib.parse import quote, unquote
 def qs():
     sign = unquote(QUIZ_SIGN)
     return f"email={quote(EMAIL, safe='')}&quizSign={quote(sign, safe='')}&questionId={QID}"
@@ -50,13 +44,16 @@ def qs():
 STATUS_URL = lambda: f"{BASE}/night-chart-status?{qs()}"
 CHART_URL  = lambda: f"{BASE}/questionData?{qs()}"
 
-# ---------------------------------------------------------------- helpers
 def redact(msg):
     sign = unquote(QUIZ_SIGN)
     for secret in {EMAIL, quote(EMAIL, safe=''), sign, quote(sign, safe=''), QUIZ_SIGN, ANTHROPIC_KEY, GH_TOKEN}:
         if secret and len(secret) > 5:
             msg = msg.replace(secret, "***")
     return msg
+
+def mask_gha(val):
+    if val and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{val}", flush=True)
 
 def log(*a):
     msg = redact(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] " + " ".join(str(x) for x in a))
@@ -74,18 +71,14 @@ def notify(text, prio="default"):
             log("ntfy failed", e)
 
 def keep_awake():
-    """Stop Windows from sleeping while this script runs (lid close still needs 'Do nothing')."""
     if os.name == "nt":
-        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
-        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-        log("Windows sleep blocked while watcher runs")
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
 
 def get_status():
     r = requests.get(STATUS_URL(), timeout=20)
     r.raise_for_status()
     return r.json()
 
-# ---------------------------------------------------------------- chart capture
 HOVER_JS = r"""
 () => {
   const out = {libs:{}, svgText:[], attrs:[], scripts:[]};
@@ -106,7 +99,7 @@ HOVER_JS = r"""
 """
 
 def capture_chart(page, url, outdir):
-    """Open the chart, collect everything that might hold the exact numbers."""
+    mask_gha(url)
     net = []
     def on_resp(resp):
         try:
@@ -123,7 +116,6 @@ def capture_chart(page, url, outdir):
     data["visibleText"] = page.inner_text("body")[:20000]
     data["network"] = net
 
-    # hover sweep: move the mouse across every chart area and record tooltip text
     tips = []
     seen = set()
     targets = page.query_selector_all("svg, canvas")
@@ -131,14 +123,13 @@ def capture_chart(page, url, outdir):
         box = t.bounding_box()
         if not box or box["width"] < 100 or box["height"] < 60:
             continue
-        # sweep marks directly if SVG has shapes
         marks = t.query_selector_all("rect, circle, path.point, path.bar, .bar, .point, [data-value], [data-date]") if t.evaluate("e=>e.tagName").lower()=="svg" else []
         points = []
         for m in marks[:400]:
             b = m.bounding_box()
             if b and b["width"] < box["width"] * 0.9:
                 points.append((b["x"] + b["width"]/2, b["y"] + b["height"]/2))
-        if not points:   # canvas or unknown: grid sweep
+        if not points:
             for i in range(0, 121):
                 x = box["x"] + box["width"] * i / 120
                 for fy in (0.25, 0.5, 0.75, 0.9):
@@ -156,10 +147,12 @@ def capture_chart(page, url, outdir):
     page.screenshot(path=str(shot), full_page=True)
     data["html"] = page.content()[:60000]
     (outdir / "capture.json").write_text(json.dumps(data, indent=1)[:2_000_000], encoding="utf-8")
+
+    # Log raw tooltips and network body count so we can verify exact numbers immediately
     log(f"captured: {len(tips)} tooltips, {len(net)} network bodies, libs={list(data['libs'])}")
+    log("RAW_TOOLTIPS:", json.dumps(tips[:25], ensure_ascii=False))
     return data, shot
 
-# ---------------------------------------------------------------- Claude
 PROMPT = """You are extracting exact data from an interactive revenue chart for an assignment.
 
 Return ONLY a JSON object, no prose, shaped exactly like:
@@ -168,8 +161,8 @@ Return ONLY a JSON object, no prose, shaped exactly like:
 Rules:
 - "values" maps EVERY date code shown on the chart (D01, D02, ... or whatever codes the page uses) to revenue as a whole-dollar integer.
 - Missing or wrong dates score zero, so include every date code exactly once.
-- Prefer exact numbers from tooltips, chart-library data, network JSON, SVG attributes or scripts over reading pixels.
-  Use the screenshot only to orient yourself and to sanity-check.
+- Prefer EXACT numbers from tooltips, chart-library data, network JSON, SVG attributes or scripts over reading pixels. DO NOT round values.
+- Use the screenshot only to orient yourself and to sanity-check.
 - If the page states units (e.g. $K, thousands) or a transformation, apply it so values are whole dollars.
 - Follow any extra instructions printed on the chart page itself.
 {feedback}
@@ -206,11 +199,10 @@ def ask_claude(data, shot, feedback=""):
             time.sleep(10)
     raise RuntimeError("Claude failed 4 times")
 
-# ---------------------------------------------------------------- GitHub (one commit, three files)
 README = """# GA6 night chart report
 
-`report.json` was produced unattended by a watcher agent: it polled the GA6 status endpoint
-every 30 seconds, opened the chart when it went live, captured tooltips / chart data / a screenshot,
+`report.json` was produced unattended by a watcher agent: it polled the GA6 status endpoint,
+opened the chart when it went live, captured tooltips / chart data / a screenshot,
 asked Claude to return exact whole-dollar revenue per date code, then committed and submitted this file.
 See `extract.txt` for the extraction script.
 """
@@ -237,39 +229,59 @@ def publish(report):
     log("published", link)
     return link
 
-# ---------------------------------------------------------------- submit on GA6
 def submit(page, link, outdir):
     page.on("dialog", lambda d: d.accept())
     page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
+    page.wait_for_timeout(4000)
     if page.locator("#logged-in-email").count() == 0:
-        raise RuntimeError("Not logged in on GA6 - run: python watcher.py --login")
-    page.locator(f"#hq-{QID}").scroll_into_view_if_needed()
-    page.locator(f"#{QID}-controls").wait_for(state="visible", timeout=120000)
+        raise RuntimeError("Not logged in on GA6 - re-export AUTH_STATE_B64")
+
+    # Wait for the input to actually exist in DOM (resilient against slow client rendering)
     inp = page.locator(f"input#{QID}")
-    inp.fill(link)
-    page.locator(f"#{QID}-controls button", has_text="Submit and grade").click()
+    try:
+        inp.wait_for(state="attached", timeout=120000)
+    except Exception:
+        # Fallback: log what IDs are present to diagnose cleanly
+        ids = page.evaluate("() => [...document.querySelectorAll('[id]')].map(e => e.id).filter(i => i.includes('chart') || i.includes('q-')).slice(0, 30)")
+        log("DEBUG missing input; matching IDs on page:", ids)
+        raise
+
+    # Expand any parent <details> element if collapsed
+    page.evaluate(f"""() => {{
+      const el = document.getElementById('{QID}');
+      if (el) {{
+        let p = el.closest('details');
+        while (p) {{ p.open = true; p = p.parentElement ? p.parentElement.closest('details') : null; }}
+        el.scrollIntoView({{block: 'center'}});
+      }}
+    }}""")
+    page.wait_for_timeout(1000)
+
+    inp.fill(link, force=True)
+    btn = page.locator(f"#{QID}-controls button", has_text="Submit and grade")
+    if btn.count() == 0:
+        btn = page.locator("button", has_text="Submit and grade").first
+    btn.click(force=True)
+
     fb = page.locator(f"#{QID}-feedback")
     text = ""
     for _ in range(90):
-        text = fb.inner_text().strip()
+        text = fb.inner_text().strip() if fb.count() else ""
         if text and "grading" not in text.lower() and "checking" not in text.lower():
             break
         page.wait_for_timeout(2000)
-    page.screenshot(path=str(outdir / "submitted.png"), full_page=True)
     log("grader feedback:", text)
+
     if CLICK_SAVE:
         try:
-            page.locator("form#exam-form button.save-action").click()
-            page.wait_for_timeout(15000)
-            page.screenshot(path=str(outdir / "saved.png"), full_page=True)
+            page.locator("form#exam-form button.save-action").click(force=True)
+            page.wait_for_timeout(10000)
             log("clicked Save")
         except Exception as e:
             log("Save click failed:", e)
     return text
 
-# ---------------------------------------------------------------- browser
 def open_context(p):
-    """Laptop: persistent Chrome profile. Cloud: fresh Chromium + exported login state."""
     if AUTH_STATE and pathlib.Path(AUTH_STATE).exists():
         browser = p.chromium.launch(headless=HEADLESS, channel=CHANNEL)
         return browser.new_context(storage_state=AUTH_STATE, viewport={"width": 1400, "height": 1000})
@@ -277,33 +289,41 @@ def open_context(p):
                                                 viewport={"width": 1400, "height": 1000})
 
 def login_ok(page):
-    """True only if GA6 shows we're logged in AND the server returned our saved scores."""
     page.goto(GA6_URL, wait_until="networkidle", timeout=90000)
     page.wait_for_timeout(5000)
     logged = page.locator("#logged-in-email").count() > 0
     saves = page.locator("#notification").inner_text() if page.locator("#notification").count() else ""
-    log("login check: logged_in =", logged, "| server scores visible =", "Score:" in saves)
+    q_present = page.locator(f"input#{QID}").count() > 0
+    log(f"login check: logged_in={logged} | server_scores={'Score:' in saves} | question_input_present={q_present}")
     return logged and "Score:" in saves
 
-# ---------------------------------------------------------------- one full solve
-def solve(test_file=None):
+def solve(cached_reports):
     from playwright.sync_api import sync_playwright
     outdir = LOGS / datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S"); outdir.mkdir()
     with sync_playwright() as p:
         ctx = open_context(p)
         page = ctx.new_page()
-        url = pathlib.Path(test_file).resolve().as_uri() if test_file else CHART_URL()
-        data, shot = capture_chart(page, url, outdir)
-        report = ask_claude(data, shot)
+        data, shot = capture_chart(page, CHART_URL(), outdir)
+
+        # Circuit breaker: reuse Claude result if assignment ID was already extracted
+        m_id = re.search(r"[a-f0-9]{24}", data.get("visibleText", ""))
+        aid = m_id.group(0) if m_id else None
+        if aid and aid in cached_reports:
+            log(f"Reusing cached report for assignment {aid} (skipping Claude call)")
+            report = cached_reports[aid]
+        else:
+            report = ask_claude(data, shot)
+            cached_reports[report["assignment"]] = report
+
         (outdir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         log("report:", json.dumps(report))
-        if test_file:
-            ctx.close(); return report
+
         best = 0.0
         feedback = ""
-        for attempt in range(3):
+        for attempt in range(MAX_SOLVE_TRIES):
             if attempt:
                 report = ask_claude(data, shot, feedback)
+                cached_reports[report["assignment"]] = report
             link = publish(report)
             feedback = submit(ctx.new_page(), link, outdir)
             try:
@@ -314,77 +334,60 @@ def solve(test_file=None):
             notify(f"Attempt {attempt+1}: score {best}. {feedback[:200]}", "high")
             if best >= 1 or not get_status().get("active"):
                 break
-            # re-capture once in case the chart needed more loading
-            data, shot = capture_chart(page, CHART_URL(), outdir)
         ctx.close()
         return best
 
-# ---------------------------------------------------------------- main loop
 def main():
-    if "--login" in sys.argv:
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(PROFILE, headless=False, channel=CHANNEL)
-            pg = ctx.new_page(); pg.goto(GA6_URL)
-            print("Log in with Google in the window, check you see 'You are logged in as', then close the window.")
-            pg.wait_for_event("close", timeout=0)
-        return
-    if "--export-auth" in sys.argv:
-        import gzip
-        from playwright.sync_api import sync_playwright
-        with sync_playwright() as p:
-            ctx = p.chromium.launch_persistent_context(PROFILE, headless=True, channel=CHANNEL)
-            pg = ctx.new_page()
-            if not login_ok(pg):
-                sys.exit("Not logged in here - run: python watcher.py --login  first")
-            st = ctx.storage_state()
-            ctx.close()
-        keep = lambda d: "sanand" in d or "google" in d
-        st["cookies"] = [c for c in st["cookies"] if keep(c["domain"])]
-        st["origins"] = [o for o in st["origins"] if "sanand" in o["origin"]]
-        blob = base64.b64encode(gzip.compress(json.dumps(st).encode())).decode()
-        (HERE / "auth_state.b64").write_text(blob)
-        print(f"Saved auth_state.b64 ({len(blob)} chars, {len(st['cookies'])} cookies). Keep it private.")
-        return
     if "--check-login" in sys.argv:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             ctx = open_context(p)
             ok = login_ok(ctx.new_page()); ctx.close()
         print("LOGIN OK" if ok else "LOGIN FAILED"); sys.exit(0 if ok else 1)
-    if "--test" in sys.argv:
-        print(json.dumps(solve(test_file=str(HERE / "test_chart.html")), indent=2)); return
     if "--status" in sys.argv:
         print(get_status()); return
 
     missing = [k for k, v in {"GA6_EMAIL": EMAIL, "GA6_QUIZ_SIGN": QUIZ_SIGN, "ANTHROPIC_API_KEY": ANTHROPIC_KEY,
                "GITHUB_TOKEN": GH_TOKEN, "GITHUB_REPO": GH_REPO}.items() if not v]
     if missing:
-        sys.exit(f"Missing in .env: {missing}")
+        sys.exit(f"Missing env vars: {missing}")
+
     keep_awake()
-    notify("Watcher started")
-    last_beat = 0; fails = 0; done_score = 0.0
+    notify("Watcher started (patched)")
+    last_beat = 0; fails = 0; done_score = 0.0; solve_tries = 0
+    cached_reports = {}
     t0 = time.time()
+
     while not RUN_MINUTES or time.time() - t0 < RUN_MINUTES * 60:
         try:
             st = get_status(); fails = 0
             if time.time() - last_beat > 3600:
                 log("heartbeat", st); last_beat = time.time()
             if st.get("active") and done_score < 1:
-                notify("CHART IS LIVE - solving now", "urgent")
-                try:
-                    done_score = solve() or 0
-                except Exception:
-                    log(traceback.format_exc()); notify("Solve crashed: " + traceback.format_exc()[-300:], "urgent")
-            elif not st.get("active") and done_score:
-                done_score = 0   # window closed; be ready if another one opens
+                if solve_tries >= MAX_SOLVE_TRIES:
+                    log(f"Hit MAX_SOLVE_TRIES ({MAX_SOLVE_TRIES}) for this window; pausing retries to save credits.")
+                else:
+                    solve_tries += 1
+                    notify(f"CHART IS LIVE - solve try {solve_tries}/{MAX_SOLVE_TRIES}", "urgent")
+                    try:
+                        done_score = solve(cached_reports) or 0
+                        if done_score >= 1:
+                            notify("SCORE 1/1 ACHIEVED - exiting cleanly", "urgent")
+                            sys.exit(0)
+                    except Exception:
+                        log(traceback.format_exc())
+                        notify("Solve crashed (try {}/{}): {}".format(solve_tries, MAX_SOLVE_TRIES, traceback.format_exc()[-300:]), "urgent")
+            elif not st.get("active") and (done_score or solve_tries):
+                done_score = 0.0; solve_tries = 0; cached_reports.clear()
         except Exception as e:
             fails += 1
             log("status error", e)
             if fails == 10:
                 notify(f"Status endpoint failing: {e}", "high")
         time.sleep(POLL_SEC)
-    log("run time limit reached, exiting (next run takes over)")
+
+    log("run time limit reached, exiting with code 42 for handoff")
+    sys.exit(42)
 
 if __name__ == "__main__":
     main()
