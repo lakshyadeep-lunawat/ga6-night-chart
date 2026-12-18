@@ -68,5 +68,16 @@ jobs:
         run: |
           echo "Unexpected exit code: ${{ steps.run_watcher.outputs.exit_code }}"
           exit 1
+      - name: Save capture for debugging (email and keys already hidden)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ga6-capture-${{ github.run_id }}
+          path: |
+            agent/logs/run-*/capture.json
+            agent/logs/run-*/chart.png
+            agent/logs/run-*/report*.json
+          retention-days: 3
+          if-no-files-found: ignore
       - run: rm -f /tmp/auth_state.json
         if: always()

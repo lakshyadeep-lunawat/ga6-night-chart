@@ -98,59 +98,121 @@ HOVER_JS = r"""
 }
 """
 
+VISIBLE_TEXT_JS = r"""() => {
+  const out = new Set();
+  const all = [];
+  const walk = root => { for (const e of root.querySelectorAll('*')) { all.push(e); if (e.shadowRoot) walk(e.shadowRoot); } };
+  walk(document);
+  const vis = e => { const cs = getComputedStyle(e);
+    return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.05; };
+  // floating HTML boxes (tooltips are almost always absolute/fixed or named tooltip/popover)
+  for (const e of all) {
+    if (e.closest('svg') || e.tagName === 'SCRIPT' || e.tagName === 'STYLE') continue;
+    const cs = getComputedStyle(e);
+    const name = ((typeof e.className === 'string' ? e.className : '') + ' ' + (e.id || '') + ' ' + (e.getAttribute('role') || '')).toLowerCase();
+    if (!(cs.position === 'absolute' || cs.position === 'fixed' || /tooltip|tip|popover|hover/.test(name))) continue;
+    if (!vis(e)) continue;
+    e.style.pointerEvents = 'none';   // a tooltip under the cursor must not block the next hover
+    const t = (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t && t.length < 300) out.add(t);
+  }
+  // text drawn inside the chart itself
+  for (const e of all.filter(x => ['text','tspan','title'].includes(x.tagName) && x.closest('svg'))) {
+    let ok = true; for (let p = e; p && p.tagName; p = p.parentElement) { if (!vis(p)) { ok = false; break; } }
+    const t = (e.textContent || '').replace(/\s+/g, ' ').trim();
+    if (ok && t) out.add('svg:' + t);
+  }
+  return [...out];
+}"""
+
+
 def capture_chart(page, url, outdir):
+    """Open the chart and collect everything that might hold the exact numbers.
+
+    Hover strategy: hover every mark (and a fine grid for line/canvas charts), wait for
+    the tooltip to finish appearing, and record any text that appears only while hovering
+    (diffed against the page's resting text). Values that appear after a delay or in a
+    second element of the tooltip are therefore captured too.
+    """
     mask_gha(url)
     net = []
     def on_resp(resp):
         try:
             ct = resp.headers.get("content-type", "")
-            if "json" in ct or "csv" in ct or "text/plain" in ct:
-                net.append({"url": resp.url.split("?")[0], "body": resp.text()[:50000]})
+            same_site = "sanand" in resp.url or "workers.dev" in resp.url
+            if "json" in ct or "csv" in ct or "text/plain" in ct or (same_site and "javascript" in ct):
+                net.append({"url": resp.url.split("?")[0], "type": ct.split(";")[0], "body": resp.text()[:120000]})
         except Exception:
             pass
     page.on("response", on_resp)
     page.goto(url, wait_until="networkidle", timeout=90000)
-    page.wait_for_timeout(3000)
+    page.wait_for_timeout(4000)
 
     data = page.evaluate(HOVER_JS)
     data["visibleText"] = page.inner_text("body")[:20000]
     data["network"] = net
+    try:
+        data["aria"] = page.locator("body").aria_snapshot()[:30000]
+    except Exception as e:
+        data["aria"] = f"unavailable: {e}"
 
-    tips = []
-    seen = set()
-    targets = page.query_selector_all("svg, canvas")
-    for t in targets:
+    baseline = set(page.evaluate(VISIBLE_TEXT_JS))
+    events, seen = [], set()
+    state = {"last": None}
+
+    def probe(x, y, tag):
+        page.mouse.move(x, y)
+        page.wait_for_timeout(70)
+        new = [t for t in page.evaluate(VISIBLE_TEXT_JS) if t not in baseline]
+        key = " | ".join(new)
+        if key and key != state["last"]:
+            page.wait_for_timeout(450)          # a new tooltip: let delayed / animated values finish
+            key = " | ".join(t for t in page.evaluate(VISIBLE_TEXT_JS) if t not in baseline)
+        state["last"] = key
+        if key and key not in seen:
+            seen.add(key)
+            events.append({"at": tag, "text": key})
+
+    def numeric_events():
+        return sum(1 for e in events if re.search(r"\d[\d,]{3,}", e["text"]))
+
+    for t in page.query_selector_all("svg, canvas"):
+        try:
+            t.scroll_into_view_if_needed(timeout=3000)   # charts below the fold can't be hovered
+            page.wait_for_timeout(200)
+        except Exception:
+            pass
         box = t.bounding_box()
         if not box or box["width"] < 100 or box["height"] < 60:
             continue
-        marks = t.query_selector_all("rect, circle, path.point, path.bar, .bar, .point, [data-value], [data-date]") if t.evaluate("e=>e.tagName").lower()=="svg" else []
-        points = []
-        for m in marks[:400]:
-            b = m.bounding_box()
-            if b and b["width"] < box["width"] * 0.9:
-                points.append((b["x"] + b["width"]/2, b["y"] + b["height"]/2))
-        if not points:
-            for i in range(0, 121):
-                x = box["x"] + box["width"] * i / 120
-                for fy in (0.25, 0.5, 0.75, 0.9):
-                    points.append((x, box["y"] + box["height"] * fy))
-        for (x, y) in points:
-            page.mouse.move(x, y)
-            page.wait_for_timeout(40)
-            txt = page.evaluate("""() => [...document.querySelectorAll('[role=tooltip], .tooltip, [class*=tooltip], [class*=Tooltip], [id*=tooltip]')]
-                   .filter(e => e.offsetParent !== null || getComputedStyle(e).opacity !== '0').map(e => e.innerText.trim()).filter(Boolean).join(' | ')""")
-            if txt and txt not in seen:
-                seen.add(txt); tips.append(txt)
-    data["tooltips"] = tips
+        if t.evaluate("e => e.tagName").lower() == "svg":
+            for m in t.query_selector_all("rect, circle, ellipse, path, polygon, line, [data-value], [data-date], [data-index]")[:600]:
+                b = m.bounding_box()
+                if b and 0 < b["width"] < box["width"] * 0.9 and b["height"] < box["height"] * 0.98:
+                    probe(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2, "mark")
+                    if b["height"] > 12:   # tall bars: also hover near the top edge
+                        probe(b["x"] + b["width"] / 2, b["y"] + 4, "mark-top")
+        if numeric_events() >= 6:
+            continue                       # marks already gave the values; skip the slow grid
+        steps = max(60, int(box["width"] / 6))
+        for fy in (0.2, 0.45, 0.7, 0.92):
+            for i in range(steps + 1):
+                probe(box["x"] + box["width"] * i / steps, box["y"] + box["height"] * fy, "grid")
     page.mouse.move(0, 0)
+
+    tips = [e["text"] for e in events]
+    data["tooltips"] = tips
+    data["hover_events"] = events[:400]
     shot = outdir / "chart.png"
     page.screenshot(path=str(shot), full_page=True)
-    data["html"] = page.content()[:60000]
-    (outdir / "capture.json").write_text(json.dumps(data, indent=1)[:2_000_000], encoding="utf-8")
+    data["html"] = page.content()[:80000]
+    (outdir / "capture.json").write_text(redact(json.dumps(data, indent=1))[:3_000_000], encoding="utf-8")
 
-    # Log raw tooltips and network body count so we can verify exact numbers immediately
-    log(f"captured: {len(tips)} tooltips, {len(net)} network bodies, libs={list(data['libs'])}")
-    log("RAW_TOOLTIPS:", json.dumps(tips[:25], ensure_ascii=False))
+    numeric = [t for t in tips if re.search(r"\d[\d,]{3,}", t)]
+    log(f"captured: {len(tips)} hover texts ({len(numeric)} with numbers), {len(net)} network bodies, libs={list(data['libs'])}")
+    log("RAW_TOOLTIPS:", json.dumps(tips[:30], ensure_ascii=False))
+    if len(numeric) < 3:
+        log("WARNING: hover texts contain almost no numbers - extraction will rely on page data/screenshot")
     return data, shot
 
 PROMPT = """You are extracting exact data from an interactive revenue chart for an assignment.
@@ -161,7 +223,8 @@ Return ONLY a JSON object, no prose, shaped exactly like:
 Rules:
 - "values" maps EVERY date code shown on the chart (D01, D02, ... or whatever codes the page uses) to revenue as a whole-dollar integer.
 - Missing or wrong dates score zero, so include every date code exactly once.
-- Prefer EXACT numbers from tooltips, chart-library data, network JSON, SVG attributes or scripts over reading pixels. DO NOT round values.
+- Prefer EXACT numbers from tooltips / hover_events, chart-library data, network JSON, aria text, SVG attributes or scripts (decode them if needed) over reading pixels. DO NOT round values.
+- A hover text like "D03 · USD 48,213" gives D03 = 48213. Match each value to its date code carefully.
 - Use the screenshot only to orient yourself and to sanity-check.
 - If the page states units (e.g. $K, thousands) or a transformation, apply it so values are whole dollars.
 - Follow any extra instructions printed on the chart page itself.
@@ -170,7 +233,7 @@ Captured page data follows.
 """
 
 def ask_claude(data, shot, feedback=""):
-    blob = json.dumps({k: data[k] for k in ("visibleText","tooltips","libs","svgText","attrs","network","scripts")}, indent=0)
+    blob = json.dumps({k: data.get(k) for k in ("visibleText","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
     if len(blob) > 350_000:
         blob = blob[:350_000]
     img = base64.b64encode(shot.read_bytes()).decode()
@@ -297,33 +360,27 @@ def login_ok(page):
     log(f"login check: logged_in={logged} | server_scores={'Score:' in saves} | question_input_present={q_present}")
     return logged and "Score:" in saves
 
-def solve(cached_reports):
+def solve(submitted):
+    """One solve try. `submitted` holds JSON of reports already submitted in this window."""
     from playwright.sync_api import sync_playwright
     outdir = LOGS / datetime.datetime.now().strftime("run-%Y%m%d-%H%M%S"); outdir.mkdir()
     with sync_playwright() as p:
         ctx = open_context(p)
         page = ctx.new_page()
         data, shot = capture_chart(page, CHART_URL(), outdir)
-
-        # Circuit breaker: reuse Claude result if assignment ID was already extracted
-        m_id = re.search(r"[a-f0-9]{24}", data.get("visibleText", ""))
-        aid = m_id.group(0) if m_id else None
-        if aid and aid in cached_reports:
-            log(f"Reusing cached report for assignment {aid} (skipping Claude call)")
-            report = cached_reports[aid]
-        else:
-            report = ask_claude(data, shot)
-            cached_reports[report["assignment"]] = report
-
-        (outdir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-        log("report:", json.dumps(report))
-
+        report = ask_claude(data, shot)
         best = 0.0
         feedback = ""
         for attempt in range(MAX_SOLVE_TRIES):
             if attempt:
                 report = ask_claude(data, shot, feedback)
-                cached_reports[report["assignment"]] = report
+            key = json.dumps(report, sort_keys=True)
+            (outdir / f"report{attempt}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            log("report:", json.dumps(report))
+            if key in submitted:
+                log("Same report already submitted in this window - not resubmitting.")
+                break
+            submitted.add(key)
             link = publish(report)
             feedback = submit(ctx.new_page(), link, outdir)
             try:
@@ -346,6 +403,14 @@ def main():
         print("LOGIN OK" if ok else "LOGIN FAILED"); sys.exit(0 if ok else 1)
     if "--status" in sys.argv:
         print(get_status()); return
+    if "--capture-test" in sys.argv:
+        from playwright.sync_api import sync_playwright
+        target = pathlib.Path(sys.argv[sys.argv.index("--capture-test") + 1]).resolve().as_uri()
+        out = LOGS / "capture-test"; out.mkdir(exist_ok=True)
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True); pg = b.new_page(viewport={"width": 1400, "height": 1000})
+            capture_chart(pg, target, out); b.close()
+        return
 
     missing = [k for k, v in {"GA6_EMAIL": EMAIL, "GA6_QUIZ_SIGN": QUIZ_SIGN, "ANTHROPIC_API_KEY": ANTHROPIC_KEY,
                "GITHUB_TOKEN": GH_TOKEN, "GITHUB_REPO": GH_REPO}.items() if not v]
@@ -355,7 +420,7 @@ def main():
     keep_awake()
     notify("Watcher started (patched)")
     last_beat = 0; fails = 0; done_score = 0.0; solve_tries = 0
-    cached_reports = {}
+    submitted = set()
     t0 = time.time()
 
     while not RUN_MINUTES or time.time() - t0 < RUN_MINUTES * 60:
@@ -370,7 +435,7 @@ def main():
                     solve_tries += 1
                     notify(f"CHART IS LIVE - solve try {solve_tries}/{MAX_SOLVE_TRIES}", "urgent")
                     try:
-                        done_score = solve(cached_reports) or 0
+                        done_score = solve(submitted) or 0
                         if done_score >= 1:
                             notify("SCORE 1/1 ACHIEVED - exiting cleanly", "urgent")
                             sys.exit(0)
@@ -378,7 +443,7 @@ def main():
                         log(traceback.format_exc())
                         notify("Solve crashed (try {}/{}): {}".format(solve_tries, MAX_SOLVE_TRIES, traceback.format_exc()[-300:]), "urgent")
             elif not st.get("active") and (done_score or solve_tries):
-                done_score = 0.0; solve_tries = 0; cached_reports.clear()
+                done_score = 0.0; solve_tries = 0; submitted.clear()
         except Exception as e:
             fails += 1
             log("status error", e)
