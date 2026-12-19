@@ -126,6 +126,90 @@ VISIBLE_TEXT_JS = r"""() => {
 }"""
 
 
+CODE_RE = re.compile(r"\bD\d{2}\b")
+
+
+def parse_value(text):
+    """Best whole-dollar value in a readout like 'D03 · 12 Dec 2026 · $48,213' -> 48213."""
+    for pat in (r"(?:\$|USD|US\$|₹|INR)\s*([\d][\d,]*)", r"\b(\d{1,3}(?:,\d{3})+)\b"):
+        m = re.findall(pat, text)
+        if m:
+            return int(m[-1].replace(",", ""))
+    nums = [int(n) for n in re.findall(r"\b\d{3,}\b", text) if not 1900 <= int(n) <= 2100]
+    return max(nums) if nums else None
+
+
+def body_lines(page):
+    lines = set()
+    try:
+        lines |= {l.strip() for l in page.inner_text("body").splitlines() if l.strip()}
+    except Exception:
+        pass
+    try:   # live regions / status boxes that announce the selected value
+        for t in page.locator("[aria-live], [role=status], output").all_inner_texts():
+            lines |= {l.strip() for l in t.splitlines() if l.strip()}
+    except Exception:
+        pass
+    return lines
+
+
+def click_through(page):
+    """Click every week tab and every date (button, then keyboard fallback); read what appears."""
+    readings = {}            # code -> readout text
+    def readout_after(action, code_hint=None):
+        before = body_lines(page)
+        action()
+        page.wait_for_timeout(350)
+        new = [l for l in body_lines(page) - before if re.search(r"\d", l)]
+        if not new:
+            page.wait_for_timeout(500)
+            new = [l for l in body_lines(page) - before if re.search(r"\d", l)]
+        return " | ".join(new)
+
+    weeks = page.get_by_role("button", name=re.compile(r"week\s*\d", re.I))
+    week_count = weeks.count()
+    week_targets = list(range(week_count)) or [None]
+    for wi in week_targets:
+        if wi is not None:
+            try:
+                weeks.nth(wi).click(timeout=3000)
+                page.wait_for_timeout(500)
+            except Exception as e:
+                log("week click failed", wi, e)
+        dates = page.locator('[aria-label="Dates"] button, [aria-label="Dates"] [role=button]')
+        if dates.count() == 0:
+            dates = page.get_by_role("button", name=re.compile(r"^\s*D\d{2}\b"))
+        for di in range(dates.count()):
+            btn = dates.nth(di)
+            try:
+                label = (btn.inner_text(timeout=2000) or "") + " " + (btn.get_attribute("aria-label") or "")
+                code = (CODE_RE.findall(label) or [None])[0]
+                text = readout_after(lambda: btn.click(timeout=3000))
+                code = code or (CODE_RE.findall(text) or [None])[0]
+                if code and text:
+                    readings[code] = text
+            except Exception as e:
+                log("date click failed", di, e)
+        # keyboard fallback: focus the chart and walk with arrow keys
+        if not readings or all(parse_value(t) is None for t in readings.values()):
+            canvas = page.locator("canvas, svg[role], [aria-label*='chart' i]").first
+            try:
+                canvas.focus(timeout=2000)
+                text = readout_after(lambda: page.keyboard.press("Home"))
+                code = (CODE_RE.findall(text) or [None])[0]
+                if code and text:
+                    readings.setdefault(code, text)
+                for _ in range(16):
+                    text = readout_after(lambda: page.keyboard.press("ArrowRight"))
+                    code = (CODE_RE.findall(text) or [None])[0]
+                    if code and text:
+                        readings.setdefault(code, text)
+            except Exception as e:
+                log("keyboard walk failed", e)
+    values = {c: parse_value(t) for c, t in readings.items()}
+    return readings, {c: v for c, v in values.items() if v is not None}
+
+
 def capture_chart(page, url, outdir):
     """Open the chart and collect everything that might hold the exact numbers.
 
@@ -156,6 +240,15 @@ def capture_chart(page, url, outdir):
     except Exception as e:
         data["aria"] = f"unavailable: {e}"
 
+    try:
+        readings, clicked = click_through(page)
+    except Exception as e:
+        log("click-through failed", e); readings, clicked = {}, {}
+    data["click_readings"] = readings
+    data["click_values"] = clicked
+    log("CLICK_READINGS:", json.dumps(readings, ensure_ascii=False)[:2500])
+    log(f"click-through: {len(clicked)} dates with values: {json.dumps(dict(sorted(clicked.items())))}")
+
     baseline = set(page.evaluate(VISIBLE_TEXT_JS))
     events, seen = [], set()
     state = {"last": None}
@@ -176,7 +269,7 @@ def capture_chart(page, url, outdir):
     def numeric_events():
         return sum(1 for e in events if re.search(r"\d[\d,]{3,}", e["text"]))
 
-    for t in page.query_selector_all("svg, canvas"):
+    for t in ([] if len(clicked) >= 6 else page.query_selector_all("svg, canvas")):
         try:
             t.scroll_into_view_if_needed(timeout=3000)   # charts below the fold can't be hovered
             page.wait_for_timeout(200)
@@ -224,7 +317,8 @@ Rules:
 - "values" maps EVERY date code shown on the chart (D01, D02, ... or whatever codes the page uses) to revenue as a whole-dollar integer.
 - Missing or wrong dates score zero, so include every date code exactly once.
 - Prefer EXACT numbers from tooltips / hover_events, chart-library data, network JSON, aria text, SVG attributes or scripts (decode them if needed) over reading pixels. DO NOT round values.
-- A hover text like "D03 · USD 48,213" gives D03 = 48213. Match each value to its date code carefully.
+- click_readings are the exact values the chart showed after clicking each date; they are the most reliable source.
+- A text like "D03 · USD 48,213" gives D03 = 48213. Match each value to its date code carefully.
 - Use the screenshot only to orient yourself and to sanity-check.
 - If the page states units (e.g. $K, thousands) or a transformation, apply it so values are whole dollars.
 - Follow any extra instructions printed on the chart page itself.
@@ -233,7 +327,7 @@ Captured page data follows.
 """
 
 def ask_claude(data, shot, feedback=""):
-    blob = json.dumps({k: data.get(k) for k in ("visibleText","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
+    blob = json.dumps({k: data.get(k) for k in ("visibleText","click_readings","click_values","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
     if len(blob) > 350_000:
         blob = blob[:350_000]
     img = base64.b64encode(shot.read_bytes()).decode()
@@ -360,6 +454,22 @@ def login_ok(page):
     log(f"login check: logged_in={logged} | server_scores={'Score:' in saves} | question_input_present={q_present}")
     return logged and "Score:" in saves
 
+def direct_report(data):
+    """Build report.json straight from clicked values when every date has one (no Claude needed)."""
+    vals = data.get("click_values") or {}
+    m = re.search(r"Assignment ID:\s*([A-Za-z0-9-]+)", data.get("visibleText", ""))
+    codes = set(CODE_RE.findall(data.get("visibleText", ""))) | set((data.get("click_readings") or {}).keys())
+    if codes:   # every date from D01 up to the highest one seen must have a value
+        top = max(int(c[1:]) for c in codes)
+        codes |= {f"D{i:02d}" for i in range(1, top + 1)}
+    if not m or len(vals) < 6 or not codes or not codes <= set(vals):
+        log(f"direct report not possible (id={'yes' if m else 'no'}, values={len(vals)}, codes={len(codes)}) - using Claude")
+        return None
+    rep = {"assignment": m.group(1), "values": dict(sorted(vals.items()))}
+    log("DIRECT report from clicked values (no Claude call)")
+    return rep
+
+
 def solve(submitted):
     """One solve try. `submitted` holds JSON of reports already submitted in this window."""
     from playwright.sync_api import sync_playwright
@@ -368,7 +478,7 @@ def solve(submitted):
         ctx = open_context(p)
         page = ctx.new_page()
         data, shot = capture_chart(page, CHART_URL(), outdir)
-        report = ask_claude(data, shot)
+        report = direct_report(data) or ask_claude(data, shot)
         best = 0.0
         feedback = ""
         for attempt in range(MAX_SOLVE_TRIES):
