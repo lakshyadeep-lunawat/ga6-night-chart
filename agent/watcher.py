@@ -128,6 +128,19 @@ VISIBLE_TEXT_JS = r"""() => {
 
 CODE_RE = re.compile(r"\bD\d{2}\b")
 
+CANVAS_HOOK = r"""(() => {
+  window.__ct = [];
+  const protos = [window.CanvasRenderingContext2D, window.OffscreenCanvasRenderingContext2D]
+    .filter(Boolean).map(c => c.prototype);
+  for (const P of protos) for (const fn of ['fillText', 'strokeText']) {
+    const orig = P[fn]; if (!orig) continue;
+    P[fn] = function (t, ...a) {
+      try { window.__ct.push(String(t)); if (window.__ct.length > 4000) window.__ct.splice(0, 1000); } catch (e) {}
+      return orig.call(this, t, ...a);
+    };
+  }
+})();"""
+
 
 def parse_value(text):
     """Best whole-dollar value in a readout like 'D03 · 12 Dec 2026 · $48,213' -> 48213."""
@@ -143,6 +156,10 @@ def body_lines(page):
     lines = set()
     try:
         lines |= {l.strip() for l in page.inner_text("body").splitlines() if l.strip()}
+    except Exception:
+        pass
+    try:   # text drawn onto <canvas> (captured by CANVAS_HOOK)
+        lines |= {"canvas: " + t.strip() for t in page.evaluate("() => (window.__ct || []).slice(-150)") if t and t.strip()}
     except Exception:
         pass
     try:   # live regions / status boxes that announce the selected value
@@ -166,19 +183,37 @@ def click_through(page):
             new = [l for l in body_lines(page) - before if re.search(r"\d", l)]
         return " | ".join(new)
 
-    weeks = page.get_by_role("button", name=re.compile(r"week\s*\d", re.I))
-    week_count = weeks.count()
-    week_targets = list(range(week_count)) or [None]
-    for wi in week_targets:
-        if wi is not None:
+    # Week controls can be buttons, tabs, radio buttons or a <select> dropdown.
+    week_re = re.compile(r"^\s*week\s*\d+\s*$", re.I)
+    week_actions = []
+    for sel in page.locator("select").all():
+        try:
+            opts = [o for o in sel.locator("option").all_inner_texts() if week_re.match(o)]
+        except Exception:
+            opts = []
+        for o in opts:
+            week_actions.append((o.strip(), lambda sel=sel, o=o: sel.select_option(label=o.strip())))
+    if not week_actions:
+        cands = page.locator("button, [role=tab], [role=radio], [role=button], [role=option], label, a")
+        for i in range(min(cands.count(), 200)):
+            el = cands.nth(i)
             try:
-                weeks.nth(wi).click(timeout=3000)
-                page.wait_for_timeout(500)
+                txt = (el.inner_text(timeout=500) or el.get_attribute("aria-label") or "").strip()
+            except Exception:
+                continue
+            if week_re.match(txt) and txt not in [w for w, _ in week_actions]:
+                week_actions.append((txt, lambda el=el: el.click(timeout=3000)))
+    log("week controls found:", [w for w, _ in week_actions] or "none")
+    visited = []
+    for wname, wact in (week_actions or [(None, None)]):
+        if wact:
+            try:
+                wact(); page.wait_for_timeout(600); visited.append(wname)
             except Exception as e:
-                log("week click failed", wi, e)
-        dates = page.locator('[aria-label="Dates"] button, [aria-label="Dates"] [role=button]')
+                log("week switch failed", wname, e)
+        dates = page.locator('[aria-label="Dates"] :is(button, [role=button], [role=tab], [role=radio], [role=option], label, a)')
         if dates.count() == 0:
-            dates = page.get_by_role("button", name=re.compile(r"^\s*D\d{2}\b"))
+            dates = page.locator("button, [role=button], [role=tab], [role=radio], [role=option], label").filter(has_text=re.compile(r"^\s*D\d{2}\s*$"))
         for di in range(dates.count()):
             btn = dates.nth(di)
             try:
@@ -207,6 +242,7 @@ def click_through(page):
             except Exception as e:
                 log("keyboard walk failed", e)
     values = {c: parse_value(t) for c, t in readings.items()}
+    readings["_weeks"] = {"found": [w for w, _ in week_actions], "visited": visited}
     return readings, {c: v for c, v in values.items() if v is not None}
 
 
@@ -224,17 +260,26 @@ def capture_chart(page, url, outdir):
         try:
             ct = resp.headers.get("content-type", "")
             same_site = "sanand" in resp.url or "workers.dev" in resp.url
-            if "json" in ct or "csv" in ct or "text/plain" in ct or (same_site and "javascript" in ct):
+            skip = any(k in ct for k in ("image/", "font", "css", "video", "audio"))
+            if not skip and ("json" in ct or "csv" in ct or "text/plain" in ct or same_site):
                 net.append({"url": resp.url.split("?")[0], "type": ct.split(";")[0], "body": resp.text()[:120000]})
         except Exception:
             pass
     page.on("response", on_resp)
+    try:
+        page.add_init_script(CANVAS_HOOK)
+    except Exception as e:
+        log("canvas hook failed", e)
     page.goto(url, wait_until="networkidle", timeout=90000)
     page.wait_for_timeout(4000)
 
     data = page.evaluate(HOVER_JS)
     data["visibleText"] = page.inner_text("body")[:20000]
     data["network"] = net
+    try:
+        data["canvas_text"] = page.evaluate("() => [...new Set(window.__ct || [])].slice(0, 400)")
+    except Exception:
+        data["canvas_text"] = []
     try:
         data["aria"] = page.locator("body").aria_snapshot()[:30000]
     except Exception as e:
@@ -327,7 +372,7 @@ Captured page data follows.
 """
 
 def ask_claude(data, shot, feedback=""):
-    blob = json.dumps({k: data.get(k) for k in ("visibleText","click_readings","click_values","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
+    blob = json.dumps({k: data.get(k) for k in ("visibleText","click_readings","click_values","canvas_text","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
     if len(blob) > 350_000:
         blob = blob[:350_000]
     img = base64.b64encode(shot.read_bytes()).decode()
@@ -458,7 +503,12 @@ def direct_report(data):
     """Build report.json straight from clicked values when every date has one (no Claude needed)."""
     vals = data.get("click_values") or {}
     m = re.search(r"Assignment ID:\s*([A-Za-z0-9-]+)", data.get("visibleText", ""))
-    codes = set(CODE_RE.findall(data.get("visibleText", ""))) | set((data.get("click_readings") or {}).keys())
+    rd = data.get("click_readings") or {}
+    wk = rd.get("_weeks") or {}
+    if len(wk.get("visited", [])) < len(wk.get("found", [])):
+        log(f"direct report refused: visited weeks {wk.get('visited')} of {wk.get('found')} - using Claude")
+        return None
+    codes = set(CODE_RE.findall(data.get("visibleText", ""))) | {k for k in rd if CODE_RE.fullmatch(k)}
     if codes:   # every date from D01 up to the highest one seen must have a value
         top = max(int(c[1:]) for c in codes)
         codes |= {f"D{i:02d}" for i in range(1, top + 1)}
