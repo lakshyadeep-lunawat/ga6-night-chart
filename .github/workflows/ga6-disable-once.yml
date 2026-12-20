@@ -1,0 +1,20 @@
+name: ga6-disable-once
+on:
+  schedule:
+    - cron: '45 18 20 12 *'   # 18:45 UTC = 00:15 IST on 21 Dec, after the 11:59 PM IST cutoff
+  workflow_dispatch:
+permissions:
+  actions: write
+jobs:
+  disable:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh workflow disable ga6-watcher.yml -R "$REPO" || true
+          for id in $(gh run list -R "$REPO" -w ga6-watcher.yml -L 20 --json status,databaseId -q '.[] | select(.status=="in_progress" or .status=="queued") | .databaseId'); do
+            gh run cancel "$id" -R "$REPO" || true
+          done
+          gh workflow disable ga6-disable-once.yml -R "$REPO" || true
