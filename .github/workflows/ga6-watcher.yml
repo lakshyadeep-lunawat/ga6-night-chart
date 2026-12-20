@@ -77,6 +77,7 @@ jobs:
             agent/logs/run-*/capture.json
             agent/logs/run-*/chart.png
             agent/logs/run-*/report*.json
+            agent/logs/run-*/img-*.png
           retention-days: 3
           if-no-files-found: ignore
       - run: rm -f /tmp/auth_state.json

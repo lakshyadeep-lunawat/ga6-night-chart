@@ -1,5 +1,5 @@
 """
-GA6 night-chart agent (fixed: submit resilience, raw tooltip logging, retry circuit breaker, exit 42 handoff).
+GA6 night-chart agent v5 (values drawn as images are read exactly; any range dropdown; fixed: submit resilience, raw tooltip logging, retry circuit breaker, exit 42 handoff).
 """
 import base64, json, os, re, sys, time, ctypes, traceback, pathlib, datetime
 import requests
@@ -142,6 +142,124 @@ CANVAS_HOOK = r"""(() => {
 })();"""
 
 
+# --- Exact reader for pixel-font digit images (e.g. 5x7 font drawn at 3x). No dependencies.
+FONT = {   # learned from the real GA6 scatter-chart images (19 Dec)
+ "0": [".###.","#...#","#..##","#.#.#","##..#","#...#",".###."],
+ "1": ["..#..",".##..","..#..","..#..","..#..","..#..",".###."],
+ "2": [".###.","#...#","....#","...#.","..#..",".#...","#####"],
+ "3": ["####.","....#","....#",".###.","....#","....#","####."],
+ "5": ["#####","#....","#....","####.","....#","....#","####."],
+ "6": [".###.","#....","#....","####.","#...#","#...#",".###."],
+ "7": ["#####","....#","...#.","..#..",".#...",".#...",".#..."],
+ "8": [".###.","#...#","#...#",".###.","#...#","#...#",".###."],
+ "9": [".###.","#...#","#...#",".####","....#","....#",".###."],
+}
+ALT = {    # "4" was never seen: two likely shapes, plus other common 5x7 styles
+ "4": ["#...#","#...#","#...#","#####","....#","....#","....#"],
+ "4b": ["...#.","..##.",".#.#.","#..#.","#####","...#.","...#."],
+ "0b": [".###.","#...#","#...#","#...#","#...#","#...#",".###."],
+ "1b": [".#...","##...",".#...",".#...",".#...",".#...","###.."],
+}
+
+def _runs(line):
+    out, n = [], 0
+    for v in line:
+        if v: n += 1
+        elif n: out.append(n); n = 0
+    if n: out.append(n)
+    return out
+
+def read_digits(w, h, gray):
+    """gray: flat list of w*h values 0..255 (dark ink on light). Returns (int|None, confident, text)."""
+    ink = [[gray[y * w + x] < 128 for x in range(w)] for y in range(h)]
+    rows = [y for y in range(h) if any(ink[y])]
+    cols = [x for x in range(w) if any(ink[y][x] for y in range(h))]
+    if not rows:
+        return None, False, ""
+    y0, y1, x0, x1 = rows[0], rows[-1], cols[0], cols[-1]
+    runs = []
+    for y in range(y0, y1 + 1): runs += _runs(ink[y][x0:x1 + 1])
+    for x in range(x0, x1 + 1): runs += _runs([ink[y][x] for y in range(y0, y1 + 1)])
+    s = max(1, min(runs))                      # pixel scale of the font
+    gh = round((y1 - y0 + 1) / s)
+    gw = round((x1 - x0 + 1) / s)
+    grid = [[ink[min(h - 1, y0 + int((r + .5) * s))][min(w - 1, x0 + int((c + .5) * s))] for c in range(gw)] for r in range(gh)]
+    # split glyphs on empty columns
+    glyphs, cur = [], []
+    for c in range(gw):
+        col = [grid[r][c] for r in range(gh)]
+        if any(col): cur.append(c)
+        elif cur: glyphs.append(cur); cur = []
+    if cur: glyphs.append(cur)
+    text, conf = "", True
+    for g in glyphs:
+        best, bd = None, 99
+        for font in (FONT, ALT):
+            for d, pat in font.items():
+                if len(pat) != gh:
+                    continue
+                # align glyph columns inside a 5-wide cell, try every offset
+                for off in range(0, 6 - len(g)):
+                    dist = 0
+                    for r in range(gh):
+                        for c in range(5):
+                            gc = c - off
+                            v = grid[r][g[gc]] if 0 <= gc < len(g) and g[0] + gc == g[gc] else False
+                            dist += v != (pat[r][c] == "#")
+                    if dist < bd: best, bd = d[0], dist
+        if best is None or bd > 3:            # not a digit we know ($ , . etc.)
+            if len(g) <= 2 and gh == 7 and not any(grid[r][g[0]] for r in range(0, 4)):
+                continue                       # comma / period: ignore
+            conf = False; text += "?"; continue
+        if bd: conf = False
+        text += best
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return (int(digits) if digits else None), conf and "?" not in text and bool(digits), text
+
+
+TIP_IMGS_JS = r"""() => {
+  const out = [];
+  const sel = '[role=status] img, [aria-live] img, output img, [id*=tip i] img, [class*=tip i] img, [class*=readout i] img';
+  for (const im of document.querySelectorAll(sel)) if (im.src) out.push(im.src);
+  return out;
+}"""
+
+DECODE_JS = r"""async (srcs) => {
+  const res = [];
+  for (const src of srcs) {
+    try {
+      const im = new Image(); im.src = src; await im.decode();
+      const w = im.naturalWidth, h = im.naturalHeight;
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(im, 0, 0);
+      const d = x.getImageData(0, 0, w, h).data, g = [];
+      for (let i = 0; i < d.length; i += 4) g.push(Math.round((d[i] + d[i+1] + d[i+2]) / 3));
+      const k = Math.max(1, Math.round(240 / Math.max(h, 1)));
+      const b = document.createElement('canvas'); b.width = w * k + 40; b.height = h * k + 40;
+      const y = b.getContext('2d'); y.fillStyle = '#fff'; y.fillRect(0, 0, b.width, b.height);
+      y.imageSmoothingEnabled = false; y.drawImage(c, 20, 20, w * k, h * k);
+      res.push({w, h, gray: g, big: b.toDataURL('image/png')});
+    } catch (e) { res.push({error: String(e)}); }
+  }
+  return res;
+}"""
+
+IMG_IN_DATA_RE = re.compile(r'\{[^{}]*?"label"\s*:\s*"(D\d{2})"[^{}]*?"(data:image/[a-z]+;base64,[A-Za-z0-9+/=]+)"[^{}]*\}|\{[^{}]*?"(data:image/[a-z]+;base64,[A-Za-z0-9+/=]+)"[^{}]*?"label"\s*:\s*"(D\d{2})"[^{}]*\}')
+
+def ocr_images(page, by_code):
+    """{code: data-url} -> ({code: int}, {code: (value, confident, text)}, {code: big data-url})"""
+    codes = sorted(by_code)
+    dec = page.evaluate(DECODE_JS, [by_code[c] for c in codes]) if codes else []
+    vals, info, big = {}, {}, {}
+    for c, d in zip(codes, dec):
+        if "error" in d:
+            info[c] = (None, False, d["error"]); continue
+        v, conf, txt = read_digits(d["w"], d["h"], d["gray"])
+        info[c] = (v, conf, txt); big[c] = d["big"]
+        if v is not None and conf:
+            vals[c] = v
+    return vals, info, big
+
 def parse_value(text):
     """Best whole-dollar value in a readout like 'D03 · 12 Dec 2026 · $48,213' -> 48213."""
     for pat in (r"(?:\$|USD|US\$|₹|INR)\s*([\d][\d,]*)", r"\b(\d{1,3}(?:,\d{3})+)\b"):
@@ -173,6 +291,7 @@ def body_lines(page):
 def click_through(page):
     """Click every week tab and every date (button, then keyboard fallback); read what appears."""
     readings = {}            # code -> readout text
+    images = {}              # code -> data URL of the image shown in the readout
     def readout_after(action, code_hint=None):
         before = body_lines(page)
         action()
@@ -184,11 +303,11 @@ def click_through(page):
         return " | ".join(new)
 
     # Week controls can be buttons, tabs, radio buttons or a <select> dropdown.
-    week_re = re.compile(r"^\s*week\s*\d+\s*$", re.I)
+    week_re = re.compile(r"^\s*(week\s*\d+|D\d{2}\s*[–—-]+\s*D\d{2}|(quarter|range|part|page|zoom)\s*\d+|Q\d)\s*$", re.I)
     week_actions = []
     for sel in page.locator("select").all():
         try:
-            opts = [o for o in sel.locator("option").all_inner_texts() if week_re.match(o)]
+            opts = [o for o in sel.locator("option").all_inner_texts() if o.strip()]   # every option of a chart dropdown
         except Exception:
             opts = []
         for o in opts:
@@ -223,10 +342,13 @@ def click_through(page):
                 code = code or (CODE_RE.findall(text) or [None])[0]
                 if code and text:
                     readings[code] = text
+                imgs = page.evaluate(TIP_IMGS_JS)
+                if code and imgs:
+                    images[code] = imgs[-1]
             except Exception as e:
                 log("date click failed", di, e)
         # keyboard fallback: focus the chart and walk with arrow keys
-        if not readings or all(parse_value(t) is None for t in readings.values()):
+        if (not readings or all(parse_value(t) is None for t in readings.values())) and not images:
             canvas = page.locator("canvas, svg[role], [aria-label*='chart' i]").first
             try:
                 canvas.focus(timeout=2000)
@@ -243,7 +365,8 @@ def click_through(page):
                 log("keyboard walk failed", e)
     values = {c: parse_value(t) for c, t in readings.items()}
     readings["_weeks"] = {"found": [w for w, _ in week_actions], "visited": visited}
-    return readings, {c: v for c, v in values.items() if v is not None}
+    readings["_images"] = sorted(images)
+    return readings, {c: v for c, v in values.items() if v is not None}, images
 
 
 def capture_chart(page, url, outdir):
@@ -286,9 +409,36 @@ def capture_chart(page, url, outdir):
         data["aria"] = f"unavailable: {e}"
 
     try:
-        readings, clicked = click_through(page)
+        readings, clicked, clicked_imgs = click_through(page)
     except Exception as e:
-        log("click-through failed", e); readings, clicked = {}, {}
+        log("click-through failed", e); readings, clicked, clicked_imgs = {}, {}, {}
+    # Values drawn as images: from the readout after each click, and from data embedded in the page.
+    page_imgs = {}
+    try:
+        for m in IMG_IN_DATA_RE.finditer(page.content()):
+            code, src = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+            page_imgs.setdefault(code, src)
+    except Exception as e:
+        log("embedded image scan failed", e)
+    img_vals, img_info, img_big = {}, {}, {}
+    try:
+        a_vals, a_info, a_big = ocr_images(page, clicked_imgs)
+        b_vals, b_info, b_big = ocr_images(page, page_imgs)
+        log("IMAGE_OCR clicked:", json.dumps({c: a_info[c][2] for c in sorted(a_info)}))
+        log("IMAGE_OCR embedded:", json.dumps({c: b_info[c][2] for c in sorted(b_info)}))
+        for c in set(a_vals) & set(b_vals):
+            if a_vals[c] != b_vals[c]:
+                log(f"WARNING {c}: clicked image says {a_vals[c]}, embedded image says {b_vals[c]} - using clicked")
+        img_vals = {**b_vals, **a_vals}
+        img_info = {**b_info, **a_info}
+        img_big = {**b_big, **a_big}
+    except Exception as e:
+        log("image OCR failed", e)
+    data["image_values"] = img_vals
+    data["image_ocr"] = {c: list(v) for c, v in img_info.items()}
+    data["_image_big"] = img_big
+    log(f"image values: {len(img_vals)} exact: {json.dumps(dict(sorted(img_vals.items())))}")
+    clicked = {**clicked, **img_vals}
     data["click_readings"] = readings
     data["click_values"] = clicked
     log("CLICK_READINGS:", json.dumps(readings, ensure_ascii=False)[:2500])
@@ -344,7 +494,12 @@ def capture_chart(page, url, outdir):
     shot = outdir / "chart.png"
     page.screenshot(path=str(shot), full_page=True)
     data["html"] = page.content()[:80000]
-    (outdir / "capture.json").write_text(redact(json.dumps(data, indent=1))[:3_000_000], encoding="utf-8")
+    (outdir / "capture.json").write_text(redact(json.dumps({k: v for k, v in data.items() if k != "_image_big"}, indent=1))[:3_000_000], encoding="utf-8")
+    for c, u in data.get("_image_big", {}).items():
+        try:
+            (outdir / f"img-{c}.png").write_bytes(base64.b64decode(u.split(",", 1)[1]))
+        except Exception:
+            pass
 
     numeric = [t for t in tips if re.search(r"\d[\d,]{3,}", t)]
     log(f"captured: {len(tips)} hover texts ({len(numeric)} with numbers), {len(net)} network bodies, libs={list(data['libs'])}")
@@ -362,6 +517,7 @@ Rules:
 - "values" maps EVERY date code shown on the chart (D01, D02, ... or whatever codes the page uses) to revenue as a whole-dollar integer.
 - Missing or wrong dates score zero, so include every date code exactly once.
 - Prefer EXACT numbers from tooltips / hover_events, chart-library data, network JSON, aria text, SVG attributes or scripts (decode them if needed) over reading pixels. DO NOT round values.
+- If value images are attached (each labelled with its date code), the exact revenue is the number written in that image: read every digit carefully. image_values / image_ocr are a local exact reading of those images; if image_ocr marks a value as confident, use it.
 - click_readings are the exact values the chart showed after clicking each date; they are the most reliable source.
 - A text like "D03 · USD 48,213" gives D03 = 48213. Match each value to its date code carefully.
 - Use the screenshot only to orient yourself and to sanity-check.
@@ -372,18 +528,17 @@ Captured page data follows.
 """
 
 def ask_claude(data, shot, feedback=""):
-    blob = json.dumps({k: data.get(k) for k in ("visibleText","click_readings","click_values","canvas_text","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
+    blob = json.dumps({k: data.get(k) for k in ("visibleText","image_values","image_ocr","click_readings","click_values","canvas_text","tooltips","hover_events","libs","svgText","attrs","aria","network","scripts")}, indent=0)
     if len(blob) > 350_000:
         blob = blob[:350_000]
     img = base64.b64encode(shot.read_bytes()).decode()
     fb = f"\nA previous attempt was graded. Grader feedback: {feedback}\nFix the problem.\n" if feedback else ""
-    body = {
-        "model": MODEL, "max_tokens": 8000,
-        "messages": [{"role": "user", "content": [
-            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}},
-            {"type": "text", "text": PROMPT.replace("{feedback}", fb) + blob},
-        ]}],
-    }
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}]
+    for c, u in sorted((data.get("_image_big") or {}).items())[:40]:
+        content += [{"type": "text", "text": f"Value image for {c}:"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": u.split(",", 1)[1]}}]
+    content.append({"type": "text", "text": PROMPT.replace("{feedback}", fb) + blob})
+    body = {"model": MODEL, "max_tokens": 8000, "messages": [{"role": "user", "content": content}]}
     for attempt in range(4):
         try:
             r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=300, headers={
@@ -506,7 +661,7 @@ def direct_report(data):
     rd = data.get("click_readings") or {}
     wk = rd.get("_weeks") or {}
     if len(wk.get("visited", [])) < len(wk.get("found", [])):
-        log(f"direct report refused: visited weeks {wk.get('visited')} of {wk.get('found')} - using Claude")
+        log(f"direct report refused: visited ranges {wk.get('visited')} of {wk.get('found')} - using Claude")
         return None
     codes = set(CODE_RE.findall(data.get("visibleText", ""))) | {k for k in rd if CODE_RE.fullmatch(k)}
     if codes:   # every date from D01 up to the highest one seen must have a value
